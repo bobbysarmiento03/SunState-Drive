@@ -31,154 +31,170 @@ jobs:
           gradle-version: '8.9'
 
       - name: Install Android SDK
+        shell: bash
         run: |
+          set -euo pipefail
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-      - name: Find and extract project ZIP
+      - name: Find and extract Sunstate Drive project
         shell: bash
         run: |
-          set -e
-          mkdir -p .sunstate-extract
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/.sunstate-extract" "$GITHUB_WORKSPACE/buildlogs"
+          : > "$GITHUB_WORKSPACE/project-discovery.log"
           ROOT=""
 
           while IFS= read -r -d '' FILE; do
-            echo "Checking archive: $FILE"
+            echo "Checking candidate: $FILE" | tee -a "$GITHUB_WORKSPACE/project-discovery.log"
 
             if ! file "$FILE" | grep -qi 'zip archive'; then
+              echo "Not a ZIP archive; skipping."
               continue
             fi
 
-            DEST="$GITHUB_WORKSPACE/.sunstate-extract/archive-$RANDOM"
+            DEST="$GITHUB_WORKSPACE/.sunstate-extract/archive-$RANDOM-$RANDOM"
 
-            if python3 - "$FILE" "$DEST" <<'PY'
-          import sys, zipfile, os
-          source, dest = sys.argv[1], sys.argv[2]
+            if ! python3 - "$FILE" "$DEST" <<'PY'
+          import os, sys, zipfile
+          source, destination = sys.argv[1], sys.argv[2]
           try:
-              with zipfile.ZipFile(source) as z:
-                  if z.testzip() is not None:
-                      raise ValueError("Corrupt ZIP")
-                  base = os.path.realpath(dest)
-                  for item in z.infolist():
-                      target = os.path.realpath(os.path.join(base, item.filename))
+              with zipfile.ZipFile(source) as archive:
+                  bad = archive.testzip()
+                  if bad is not None:
+                      raise ValueError(f"Corrupt ZIP member: {bad}")
+                  base = os.path.realpath(destination)
+                  for member in archive.infolist():
+                      target = os.path.realpath(os.path.join(base, member.filename))
                       if target != base and not target.startswith(base + os.sep):
-                          raise ValueError("Unsafe archive path")
-                  z.extractall(base)
-          except Exception as e:
-              print("Extraction failed:", e)
+                          raise ValueError(f"Unsafe archive path: {member.filename}")
+                  archive.extractall(base)
+          except Exception as error:
+              print(f"Extraction failed: {error}")
               sys.exit(1)
           PY
             then
-              FOUND="$(find "$DEST" -type f -name settings.gradle -print -quit)"
-              if [ -n "$FOUND" ]; then
-                ROOT="$(dirname "$FOUND")"
-                break
-              fi
+              echo "Extraction failed; trying next candidate."
+              continue
+            fi
+
+            FOUND="$(find "$DEST" -type f -name settings.gradle -print -quit)"
+            if [ -n "$FOUND" ]; then
+              ROOT="$(dirname "$FOUND")"
+              echo "Found project: $ROOT"
+              break
             fi
           done < <(find "$GITHUB_WORKSPACE" -type f \
             \( -iname '*.zip' -o -iname '*sunstate*drive*' \) \
-            ! -path '*/.git/*' -print0)
+            ! -path '*/.git/*' ! -path '*/.sunstate-extract/*' -print0)
 
           if [ -z "$ROOT" ]; then
-            FOUND="$(find "$GITHUB_WORKSPACE" -type f \
-              -name settings.gradle \
-              ! -path '*/.git/*' -print -quit)"
+            FOUND="$(find "$GITHUB_WORKSPACE" -type f -name settings.gradle \
+              ! -path '*/.git/*' ! -path '*/.sunstate-extract/*' -print -quit)"
             if [ -n "$FOUND" ]; then
               ROOT="$(dirname "$FOUND")"
             fi
           fi
 
           if [ -z "$ROOT" ]; then
-            echo "No Gradle project found."
+            echo "ERROR: No Gradle project found."
             exit 1
           fi
 
           if [ ! -f "$ROOT/app/build.gradle" ] || \
              [ ! -f "$ROOT/app/src/main/AndroidManifest.xml" ]; then
-            echo "Android project files are missing."
+            echo "ERROR: Android project files are missing."
             exit 1
           fi
 
           echo "$ROOT" > "$GITHUB_WORKSPACE/.sunstate-project-root"
-          echo "Found project: $ROOT"
+          echo "Selected project: $ROOT"
 
-      - name: Configure dependency mirrors
-        run: |
-          mkdir -p ~/.gradle/init.d
-
-          cat > ~/.gradle/init.d/maven-mirror.gradle <<'GRADLE'
-          allprojects {
-              buildscript.repositories {
-                  maven {
-                      url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
-                  }
-              }
-              repositories {
-                  maven {
-                      url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
-                  }
-              }
-          }
-
-          settingsEvaluated { settings ->
-              settings.pluginManagement.repositories {
-                  maven {
-                      url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
-                  }
-              }
-          }
-          GRADLE
-
-      - name: Build APK with network retries
+      - name: Add Maven Central mirror to settings repositories
         shell: bash
         run: |
-          set -u
+          set -euo pipefail
+          ROOT="$(cat "$GITHUB_WORKSPACE/.sunstate-project-root")"
+          SETTINGS="$ROOT/settings.gradle"
 
+          python3 - "$SETTINGS" <<'PY'
+          import pathlib, re, sys
+          path = pathlib.Path(sys.argv[1])
+          source = path.read_text(encoding="utf-8")
+          mirror = 'maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }'
+
+          if "maven-central.storage-download.googleapis.com/maven2/" not in source:
+              source, count = re.subn(
+                  r'google\s*\(\)',
+                  lambda match: match.group(0) + "\n        " + mirror,
+                  source
+              )
+              if count == 0:
+                  raise SystemExit("Could not find google() in settings.gradle. Mirror not injected.")
+              path.write_text(source, encoding="utf-8")
+              print("Added Maven mirror to settings repositories.")
+          else:
+              print("Maven mirror already exists.")
+
+          PY
+
+      - name: Build APK with rate-limit retries
+        shell: bash
+        run: |
+          set -euo pipefail
           ROOT="$(cat "$GITHUB_WORKSPACE/.sunstate-project-root")"
           cd "$ROOT"
 
-          mkdir -p "$GITHUB_WORKSPACE/buildlogs"
+          mkdir -p "$GITHUB_WORKSPACE/buildlogs" "$GITHUB_WORKSPACE/apk-output"
+
           SUCCESS=0
 
           for ATTEMPT in 1 2 3 4; do
             echo "Build attempt $ATTEMPT of 4"
+            LOG="$GITHUB_WORKSPACE/buildlogs/attempt-$ATTEMPT.log"
 
-            if gradle \
-              --no-daemon \
-              --stacktrace \
-              --max-workers=2 \
-              :app:assembleDebug \
-              > "$GITHUB_WORKSPACE/buildlogs/attempt-$ATTEMPT.log" 2>&1; then
+            if gradle --no-daemon --stacktrace --max-workers=2 \
+              :app:assembleDebug > "$LOG" 2>&1; then
 
               APK="$(find app/build/outputs/apk -type f \
-                -name '*.apk' -size +0c -print -quit)"
+                -name '*.apk' -size +0c -print -quit 2>/dev/null || true)"
 
               if [ -n "$APK" ]; then
-                mkdir -p "$GITHUB_WORKSPACE/apk-output"
                 cp "$APK" "$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
+                echo "APK successfully created."
                 SUCCESS=1
                 break
               fi
+
+              echo "Gradle succeeded but no APK was found." >> "$LOG"
             fi
 
-            echo "Attempt $ATTEMPT failed."
+            if [ "$ATTEMPT" -eq 4 ]; then
+              break
+            fi
 
-            if [ "$ATTEMPT" -lt 4 ]; then
+            if grep -Eiq \
+              '429|Too Many Requests|5[0-9][0-9] Server Error|Could not GET|Could not HEAD|Read timed out|Connection reset|UnknownHostException|Temporary failure in name resolution' \
+              "$LOG"; then
+
               WAIT=$((ATTEMPT * 30))
-              echo "Waiting $WAIT seconds before retry..."
+              echo "Network error. Retrying in $WAIT seconds."
               sleep "$WAIT"
+            else
+              echo "Non-network build error. Stopping retries."
+              tail -n 100 "$LOG"
+              exit 1
             fi
           done
 
           if [ "$SUCCESS" -ne 1 ]; then
-            echo "All build retries failed."
+            echo "Build failed after all retries."
+            tail -n 120 "$GITHUB_WORKSPACE/buildlogs/attempt-4.log" || true
             exit 1
           fi
-
-          echo "APK successfully created."
 
       - name: Upload APK artifact
         if: success()
@@ -189,11 +205,13 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload build logs
+      - name: Upload diagnostics and build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Sunstate-Drive-Build-Logs
-          path: buildlogs/
+          path: |
+            project-discovery.log
+            buildlogs/
           if-no-files-found: warn
           retention-days: 30
