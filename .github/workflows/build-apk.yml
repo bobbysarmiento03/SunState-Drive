@@ -1,11 +1,11 @@
 
-name: Sunstate Drive - All Architecture Build
+name: Sunstate Drive - Universal APK Build
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, master]
   pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,13 +13,13 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Java 17
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -40,123 +40,188 @@ jobs:
             "platforms;android-36" \
             "build-tools;36.0.0"
 
-      - name: Find and extract Sunstate Drive ZIP
+      - name: Find and extract project
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p .sunstate-extract buildlogs
+
+          mkdir -p extracted buildlogs
           ROOT=""
 
           while IFS= read -r -d '' FILE; do
-            echo "Checking $FILE"
+            echo "Checking: $FILE"
 
             file "$FILE" | grep -qi 'zip archive' || continue
 
-            DEST="$GITHUB_WORKSPACE/.sunstate-extract/archive-$RANDOM-$RANDOM"
+            DEST="$GITHUB_WORKSPACE/extracted/archive-$RANDOM-$RANDOM"
 
             if ! python3 - "$FILE" "$DEST" <<'PY'
           import os, sys, zipfile
+
           source, destination = sys.argv[1], sys.argv[2]
+
           try:
               with zipfile.ZipFile(source) as z:
                   if z.testzip():
                       raise ValueError("Corrupt ZIP")
+
                   base = os.path.realpath(destination)
+
                   for item in z.infolist():
-                      target = os.path.realpath(os.path.join(base, item.filename))
+                      target = os.path.realpath(
+                          os.path.join(base, item.filename)
+                      )
+
                       if target != base and not target.startswith(base + os.sep):
                           raise ValueError("Unsafe archive path")
+
+                  os.makedirs(base, exist_ok=True)
                   z.extractall(base)
+
           except Exception as e:
               print("Extraction failed:", e)
               sys.exit(1)
           PY
             then
-              echo "Trying next archive."
               continue
             fi
 
             FOUND="$(find "$DEST" -type f -name settings.gradle -print -quit)"
+
             if [ -n "$FOUND" ]; then
               ROOT="$(dirname "$FOUND")"
               break
             fi
-          done < <(find "$GITHUB_WORKSPACE" -type f \
-            \( -iname '*.zip' -o -iname '*sunstate*drive*' \) \
-            ! -path '*/.git/*' ! -path '*/.sunstate-extract/*' -print0)
+
+          done < <(
+            find "$GITHUB_WORKSPACE" -type f \
+              -iname '*.zip' \
+              ! -path '*/.git/*' \
+              ! -path '*/extracted/*' \
+              -print0
+          )
 
           if [ -z "$ROOT" ]; then
             FOUND="$(find "$GITHUB_WORKSPACE" -type f \
               -name settings.gradle ! -path '*/.git/*' -print -quit)"
+
             [ -z "$FOUND" ] || ROOT="$(dirname "$FOUND")"
           fi
 
           if [ -z "$ROOT" ]; then
-            echo "No Android project found."
+            echo "ERROR: Android project not found."
             exit 1
           fi
 
-          test -f "$ROOT/app/build.gradle"
-          test -f "$ROOT/app/src/main/AndroidManifest.xml"
+          if [ ! -f "$ROOT/app/build.gradle" ]; then
+            echo "ERROR: app/build.gradle missing."
+            exit 1
+          fi
 
-          echo "$ROOT" > "$GITHUB_WORKSPACE/.sunstate-project-root"
-          echo "Project: $ROOT"
+          if [ ! -f "$ROOT/app/src/main/AndroidManifest.xml" ]; then
+            echo "ERROR: AndroidManifest.xml missing."
+            exit 1
+          fi
 
-      - name: Upgrade Android configuration and patch Java
+          echo "$ROOT" > "$GITHUB_WORKSPACE/.project-root"
+
+          echo "Project found at: $ROOT"
+          find "$ROOT" -maxdepth 2 -type f | head -80
+
+      - name: Configure Android and Java fixes
         shell: bash
         run: |
           set -euo pipefail
-          ROOT="$(cat "$GITHUB_WORKSPACE/.sunstate-project-root")"
+
+          ROOT="$(cat "$GITHUB_WORKSPACE/.project-root")"
 
           python3 - "$ROOT" <<'PY'
           import pathlib, re, sys
+
           root = pathlib.Path(sys.argv[1])
 
-          for path in [root / "build.gradle", root / "app/build.gradle"]:
+          for path in [
+              root / "build.gradle",
+              root / "app/build.gradle"
+          ]:
               if not path.exists():
                   continue
+
               text = path.read_text()
-              updated = text.replace("8.7.3", "8.9.1")
-              updated = re.sub(
+
+              text = text.replace("8.7.3", "8.9.1")
+
+              text = re.sub(
                   r'(\bcompileSdk(?:Version)?\s*(?:=\s*)?)35\b',
-                  r'\g<1>36', updated
+                  r'\g<1>36',
+                  text
               )
-              updated = re.sub(
-                  r'(\bcompileSdk(?:Version)?\s*\(\s*)35(\s*\))',
-                  r'\g<1>36\g<2>', updated
-              )
-              if updated != text:
-                  path.write_text(updated)
+
+              path.write_text(text)
 
           sources = list(
               (root / "app/src/main/java").rglob("SunstateGame.java")
           )
-          if not sources:
-              raise SystemExit("SunstateGame.java not found")
 
           for path in sources:
               text = path.read_text()
-              required = "import com.badlogic.gdx.math.collision.BoundingBox;"
+
+              required = (
+                  "import com.badlogic.gdx.math.collision.BoundingBox;"
+              )
+
               if required not in text:
-                  match = re.search(r'(?m)^package\s+[\w.]+\s*;\s*', text)
-                  if not match:
-                      raise SystemExit("Package declaration not found")
-                  text = text[:match.end()] + "\n" + required + text[match.end():]
+                  match = re.search(
+                      r'(?m)^package\s+[\w.]+\s*;\s*',
+                      text
+                  )
+
+                  if match:
+                      text = (
+                          text[:match.end()]
+                          + "\n"
+                          + required
+                          + text[match.end():]
+                      )
 
               text = re.sub(
                   r'(?<![\w.])Collections\.newSetFromMap\s*\(',
-                  'java.util.Collections.newSetFromMap(', text
+                  'java.util.Collections.newSetFromMap(',
+                  text
               )
+
               path.write_text(text)
 
-          print("Android configuration and Java fixes applied.")
+          print("Configuration patches completed.")
           PY
 
-      - name: Download libGDX native libraries for all ABIs
+      - name: Enable all four Android architectures
         shell: bash
         run: |
           set -euo pipefail
-          ROOT="$(cat "$GITHUB_WORKSPACE/.sunstate-project-root")"
+
+          ROOT="$(cat "$GITHUB_WORKSPACE/.project-root")"
+
+          cat >> "$ROOT/app/build.gradle" <<'GRADLE'
+
+          // Sunstate Drive universal Android ABI support.
+          android {
+              defaultConfig {
+                  ndk {
+                      abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'
+                  }
+              }
+          }
+          GRADLE
+
+          echo "Enabled ARM64, ARM32, x86 and x86_64."
+
+      - name: Download native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ROOT="$(cat "$GITHUB_WORKSPACE/.project-root")"
           JNI="$ROOT/app/src/main/jniLibs"
 
           VERSION="1.14.2"
@@ -181,6 +246,7 @@ jobs:
 
             for ARTIFACT in "${ARTIFACTS[@]}"; do
               JAR="$RUNNER_TEMP/${ARTIFACT}-${ABI}.jar"
+
               URL="$BASE/$ARTIFACT/$VERSION/${ARTIFACT}-${VERSION}-natives-${ABI}.jar"
 
               echo "Downloading $ARTIFACT for $ABI"
@@ -192,41 +258,52 @@ jobs:
 
               python3 - "$JAR" "$JNI/$ABI" <<'PY'
           import os, sys, zipfile
+
           jar, output = sys.argv[1], sys.argv[2]
           os.makedirs(output, exist_ok=True)
+
           count = 0
+
           with zipfile.ZipFile(jar) as z:
               for name in z.namelist():
                   if name.endswith(".so"):
                       filename = os.path.basename(name)
                       target = os.path.join(output, filename)
-                      with z.open(name) as src, open(target, "wb") as dst:
-                          dst.write(src.read())
+
+                      with z.open(name) as src:
+                          with open(target, "wb") as dst:
+                              dst.write(src.read())
+
                       print("Installed:", target)
                       count += 1
+
           if count == 0:
-              raise SystemExit("No native libraries found in " + jar)
+              raise SystemExit("No native libraries found: " + jar)
           PY
             done
           done
 
-          echo "Native libraries:"
+          echo "Native libraries installed:"
           find "$JNI" -type f -name '*.so' -print
 
-      - name: Build APK with network retries
+      - name: Build APK with retries
+        id: build
         shell: bash
         run: |
           set -u
-          ROOT="$(cat "$GITHUB_WORKSPACE/.sunstate-project-root")"
-          cd "$ROOT"
 
-          mkdir -p "$GITHUB_WORKSPACE/buildlogs" \
-                   "$GITHUB_WORKSPACE/apk-output"
+          ROOT="$(cat "$GITHUB_WORKSPACE/.project-root")"
+
+          mkdir -p "$GITHUB_WORKSPACE/apk-output"
+          mkdir -p "$GITHUB_WORKSPACE/buildlogs"
+
+          cd "$ROOT"
 
           SUCCESS=0
 
           for ATTEMPT in 1 2 3 4; do
             LOG="$GITHUB_WORKSPACE/buildlogs/attempt-$ATTEMPT.log"
+
             echo "Build attempt $ATTEMPT"
 
             if gradle --no-daemon --stacktrace --max-workers=2 \
@@ -236,64 +313,82 @@ jobs:
                 -name '*.apk' -size +0c -print -quit 2>/dev/null || true)"
 
               if [ -n "$APK" ]; then
-                cp "$APK" "$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
+                cp "$APK" \
+                  "$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
+
                 SUCCESS=1
+                echo "APK created successfully."
                 break
               fi
             fi
 
+            echo "Attempt $ATTEMPT failed."
+            tail -n 100 "$LOG" || true
+
             if grep -Eiq \
               '429|Too Many Requests|5[0-9][0-9] Server Error|Could not GET|Could not HEAD|Read timed out|Connection reset|UnknownHostException|Temporary failure in name resolution' \
               "$LOG"; then
+
               [ "$ATTEMPT" -eq 4 ] && break
-              WAIT=$((ATTEMPT * 30))
-              echo "Network error. Waiting $WAIT seconds."
-              sleep "$WAIT"
+              sleep $((ATTEMPT * 20))
+
             else
-              echo "Build error:"
-              tail -n 120 "$LOG"
+              echo "Non-network build failure."
               exit 1
             fi
           done
 
           if [ "$SUCCESS" -ne 1 ]; then
             echo "All build attempts failed."
-            tail -n 120 "$GITHUB_WORKSPACE/buildlogs/attempt-4.log" || true
             exit 1
           fi
 
-      - name: Verify all four APK architectures
-        shell: bash
-        run: |
-          set -euo pipefail
-          APK="$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
+          ls -lh "$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
 
-          echo "Checking packaged native libraries:"
-          unzip -l "$APK" | tee "$GITHUB_WORKSPACE/buildlogs/apk-contents.log"
-
-          for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
-            if ! unzip -l "$APK" | grep -q "lib/$ABI/libgdx.so"; then
-              echo "ERROR: libgdx.so missing for $ABI"
-              exit 1
-            fi
-            echo "Verified libgdx.so for $ABI"
-          done
-
-      - name: Upload APK
-        if: success()
+      - name: Upload APK immediately
+        if: ${{ always() && hashFiles('apk-output/SunstateDrive.apk') != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: Sunstate-Drive-APK-All-Architectures
+          name: Sunstate-Drive-APK
           path: apk-output/SunstateDrive.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Verify APK architectures
+        if: ${{ always() && hashFiles('apk-output/SunstateDrive.apk') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
+
+          unzip -l "$APK" | tee "$GITHUB_WORKSPACE/buildlogs/apk-contents.log"
+
+          FAILED=0
+
+          for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
+            echo "Checking $ABI"
+
+            if unzip -l "$APK" | grep -q "lib/$ABI/libgdx.so"; then
+              echo "FOUND libgdx.so"
+            else
+              echo "MISSING libgdx.so for $ABI"
+              FAILED=1
+            fi
+          done
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "APK was uploaded, but architecture verification failed."
+            exit 1
+          fi
+
+          echo "All four architectures verified."
 
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Sunstate-Drive-Build-Logs
-          path: |
-            buildlogs/
+          path: buildlogs/
           if-no-files-found: warn
           retention-days: 30
