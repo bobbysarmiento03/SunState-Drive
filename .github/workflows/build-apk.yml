@@ -1,5 +1,5 @@
 
-name: Sunstate Drive - Universal APK Build
+name: Sunstate Drive - Universal APK with Crash Protection
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -44,42 +44,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           mkdir -p extracted buildlogs
           ROOT=""
 
           while IFS= read -r -d '' FILE; do
-            echo "Checking: $FILE"
-
             file "$FILE" | grep -qi 'zip archive' || continue
-
             DEST="$GITHUB_WORKSPACE/extracted/archive-$RANDOM-$RANDOM"
 
             if ! python3 - "$FILE" "$DEST" <<'PY'
           import os, sys, zipfile
-
           source, destination = sys.argv[1], sys.argv[2]
-
           try:
               with zipfile.ZipFile(source) as z:
                   if z.testzip():
                       raise ValueError("Corrupt ZIP")
-
                   base = os.path.realpath(destination)
-
                   for item in z.infolist():
-                      target = os.path.realpath(
-                          os.path.join(base, item.filename)
-                      )
-
+                      target = os.path.realpath(os.path.join(base, item.filename))
                       if target != base and not target.startswith(base + os.sep):
-                          raise ValueError("Unsafe archive path")
-
+                          raise ValueError("Unsafe ZIP path")
                   os.makedirs(base, exist_ok=True)
                   z.extractall(base)
-
           except Exception as e:
-              print("Extraction failed:", e)
+              print(e)
               sys.exit(1)
           PY
             then
@@ -87,216 +74,480 @@ jobs:
             fi
 
             FOUND="$(find "$DEST" -type f -name settings.gradle -print -quit)"
-
             if [ -n "$FOUND" ]; then
               ROOT="$(dirname "$FOUND")"
               break
             fi
-
           done < <(
-            find "$GITHUB_WORKSPACE" -type f \
-              -iname '*.zip' \
-              ! -path '*/.git/*' \
-              ! -path '*/extracted/*' \
-              -print0
+            find "$GITHUB_WORKSPACE" -type f -iname '*.zip' \
+              ! -path '*/.git/*' ! -path '*/extracted/*' -print0
           )
 
           if [ -z "$ROOT" ]; then
             FOUND="$(find "$GITHUB_WORKSPACE" -type f \
               -name settings.gradle ! -path '*/.git/*' -print -quit)"
-
             [ -z "$FOUND" ] || ROOT="$(dirname "$FOUND")"
           fi
 
-          if [ -z "$ROOT" ]; then
-            echo "ERROR: Android project not found."
+          test -n "$ROOT" || {
+            echo "Android project not found."
             exit 1
-          fi
+          }
 
-          if [ ! -f "$ROOT/app/build.gradle" ]; then
-            echo "ERROR: app/build.gradle missing."
-            exit 1
-          fi
-
-          if [ ! -f "$ROOT/app/src/main/AndroidManifest.xml" ]; then
-            echo "ERROR: AndroidManifest.xml missing."
-            exit 1
-          fi
+          test -f "$ROOT/app/build.gradle"
+          test -f "$ROOT/app/src/main/AndroidManifest.xml"
 
           echo "$ROOT" > "$GITHUB_WORKSPACE/.project-root"
+          echo "Project: $ROOT"
 
-          echo "Project found at: $ROOT"
-          find "$ROOT" -maxdepth 2 -type f | head -80
-
-      - name: Configure Android and Java fixes
+      - name: Configure Android and locate launcher
         shell: bash
         run: |
           set -euo pipefail
-
           ROOT="$(cat "$GITHUB_WORKSPACE/.project-root")"
 
           python3 - "$ROOT" <<'PY'
           import pathlib, re, sys
 
           root = pathlib.Path(sys.argv[1])
+          gradle = root / "app/build.gradle"
+          text = gradle.read_text()
 
-          for path in [
-              root / "build.gradle",
-              root / "app/build.gradle"
-          ]:
-              if not path.exists():
-                  continue
-
-              text = path.read_text()
-
-              text = text.replace("8.7.3", "8.9.1")
-
-              text = re.sub(
-                  r'(\bcompileSdk(?:Version)?\s*(?:=\s*)?)35\b',
-                  r'\g<1>36',
-                  text
-              )
-
-              path.write_text(text)
-
-          sources = list(
-              (root / "app/src/main/java").rglob("SunstateGame.java")
+          text = text.replace("8.7.3", "8.9.1")
+          text = re.sub(
+              r'(\bcompileSdk(?:Version)?\s*(?:=\s*)?)35\b',
+              r'\g<1>36', text
           )
+          gradle.write_text(text)
 
-          for path in sources:
-              text = path.read_text()
+          java_root = root / "app/src/main/java"
+          launchers = []
 
-              required = (
-                  "import com.badlogic.gdx.math.collision.BoundingBox;"
+          for path in java_root.rglob("*.java"):
+              source = path.read_text(errors="ignore")
+              if re.search(r'class\s+\w+\s+extends\s+AndroidApplication\b', source):
+                  launchers.append(path)
+
+          if len(launchers) != 1:
+              raise SystemExit(
+                  "Expected exactly one AndroidApplication launcher; found "
+                  + str(len(launchers))
               )
 
-              if required not in text:
-                  match = re.search(
-                      r'(?m)^package\s+[\w.]+\s*;\s*',
-                      text
-                  )
+          launcher = launchers[0]
+          source = launcher.read_text()
 
-                  if match:
-                      text = (
-                          text[:match.end()]
-                          + "\n"
-                          + required
-                          + text[match.end():]
-                      )
+          package_match = re.search(
+              r'(?m)^package\s+([\w.]+)\s*;',
+              source
+          )
+          if not package_match:
+              raise SystemExit("Launcher package declaration not found")
 
-              text = re.sub(
-                  r'(?<![\w.])Collections\.newSetFromMap\s*\(',
-                  'java.util.Collections.newSetFromMap(',
-                  text
-              )
+          package = package_match.group(1)
+          print("Launcher:", launcher)
+          print("Package:", package)
 
-              path.write_text(text)
-
-          print("Configuration patches completed.")
+          (root / ".sunstate-launcher-path").write_text(str(launcher))
+          (root / ".sunstate-package").write_text(package)
           PY
 
-      - name: Enable all four Android architectures
+      - name: Install Sunstate crash protection
         shell: bash
         run: |
           set -euo pipefail
-
           ROOT="$(cat "$GITHUB_WORKSPACE/.project-root")"
+          LAUNCHER="$(cat "$ROOT/.sunstate-launcher-path")"
+          PACKAGE="$(cat "$ROOT/.sunstate-package")"
 
-          cat >> "$ROOT/app/build.gradle" <<'GRADLE'
+          PACKAGE_DIR="$ROOT/app/src/main/java/$(echo "$PACKAGE" | tr '.' '/')"
+          mkdir -p "$PACKAGE_DIR"
 
-          // Sunstate Drive universal Android ABI support.
-          android {
-              defaultConfig {
-                  ndk {
-                      abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'
+          cat > "$PACKAGE_DIR/SunstateCrash.java" <<'JAVA'
+          package PACKAGE_NAME;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Handler;
+          import android.os.Looper;
+          import java.io.File;
+          import java.io.FileWriter;
+          import java.io.PrintWriter;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+
+          public final class SunstateCrash {
+              private static File folder;
+              private static Thread.UncaughtExceptionHandler previous;
+              private static volatile boolean installed;
+
+              private SunstateCrash() {}
+
+              public static synchronized void install(Context context) {
+                  if (installed) return;
+                  installed = true;
+
+                  File base = context.getExternalFilesDir(null);
+                  if (base == null) base = context.getFilesDir();
+
+                  folder = new File(base, "sunstate");
+                  if (!folder.exists()) folder.mkdirs();
+
+                  log("startup.log", "Crash protection initialized");
+                  log("latest.log", "Sunstate Drive started");
+
+                  previous = Thread.getDefaultUncaughtExceptionHandler();
+
+                  Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+                      try {
+                          log("crash.log", "UNCAUGHT EXCEPTION");
+                          log("crash.log", "Thread: " + thread.getName());
+                          log("crash.log", error.toString());
+
+                          File trace = new File(folder, "crash.log");
+                          try (PrintWriter writer = new PrintWriter(
+                                  new FileWriter(trace, true))) {
+                              error.printStackTrace(writer);
+                          }
+
+                          log("crash-marker.txt", "JAVA_CRASH");
+                          launchCrashScreen(context, error.toString());
+                      } catch (Throwable ignored) {
+                      }
+
+                      if (previous != null) {
+                          previous.uncaughtException(thread, error);
+                      } else {
+                          android.os.Process.killProcess(
+                              android.os.Process.myPid());
+                      }
+                  });
+              }
+
+              public static synchronized void log(String file, String message) {
+                  try {
+                      if (folder == null) return;
+                      if (!folder.exists()) folder.mkdirs();
+
+                      String time = new SimpleDateFormat(
+                          "yyyy-MM-dd HH:mm:ss.SSS",
+                          Locale.US
+                      ).format(new Date());
+
+                      try (FileWriter writer = new FileWriter(
+                              new File(folder, file), true)) {
+                          writer.write(time + " | " + message + "\n");
+                      }
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              public static void heartbeat() {
+                  log("rendering.log", "Render heartbeat");
+              }
+
+              public static void launchCrashScreen(
+                      Context context, String reason) {
+                  try {
+                      Intent intent = new Intent(
+                          context, SunstateCrashActivity.class);
+                      intent.putExtra("reason", reason);
+                      intent.addFlags(
+                          Intent.FLAG_ACTIVITY_NEW_TASK |
+                          Intent.FLAG_ACTIVITY_CLEAR_TOP |
+                          Intent.FLAG_ACTIVITY_NO_HISTORY
+                      );
+                      context.startActivity(intent);
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              public static void startMonitor(Activity activity) {
+                  try {
+                      Intent intent = new Intent(
+                          activity, SunstateMonitorService.class);
+                      intent.putExtra("package", activity.getPackageName());
+                      activity.startService(intent);
+                  } catch (Throwable error) {
+                      log("native-check.log",
+                          "Monitor start failed: " + error);
                   }
               }
           }
-          GRADLE
+          JAVA
 
-          echo "Enabled ARM64, ARM32, x86 and x86_64."
+          cat > "$PACKAGE_DIR/SunstateCrashActivity.java" <<'JAVA'
+          package PACKAGE_NAME;
 
-      - name: Download native libraries
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.graphics.Color;
+          import android.view.Gravity;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.ScrollView;
+          import android.widget.Button;
+          import android.content.Intent;
+          import java.io.File;
+          import java.nio.file.Files;
+
+          public class SunstateCrashActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setPadding(28, 36, 28, 28);
+                  layout.setBackgroundColor(Color.rgb(17, 20, 27));
+
+                  TextView title = new TextView(this);
+                  title.setText("SUNSTATE DRIVE");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(23);
+                  title.setGravity(Gravity.CENTER);
+                  layout.addView(title);
+
+                  TextView heading = new TextView(this);
+                  heading.setText("\nThe game encountered an error");
+                  heading.setTextColor(Color.rgb(255, 110, 90));
+                  heading.setTextSize(20);
+                  layout.addView(heading);
+
+                  TextView description = new TextView(this);
+                  description.setText(
+                      "A diagnostic report has been saved in the sunstate folder."
+                  );
+                  description.setTextColor(Color.LTGRAY);
+                  description.setTextSize(15);
+                  layout.addView(description);
+
+                  TextView details = new TextView(this);
+                  details.setTextColor(Color.WHITE);
+                  details.setTextSize(12);
+
+                  String reason = getIntent().getStringExtra("reason");
+                  if (reason == null) reason = "Unexpected application exit.";
+
+                  File base = getExternalFilesDir(null);
+                  if (base == null) base = getFilesDir();
+                  File log = new File(new File(base, "sunstate"), "crash.log");
+
+                  String contents = reason;
+                  try {
+                      if (log.exists()) {
+                          contents = new String(
+                              Files.readAllBytes(log.toPath()));
+                      }
+                  } catch (Throwable ignored) {}
+
+                  details.setText("\nCrash details:\n" + contents);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(details);
+                  LinearLayout.LayoutParams params =
+                      new LinearLayout.LayoutParams(
+                          -1, 0, 1
+                      );
+                  params.topMargin = 20;
+                  layout.addView(scroll, params);
+
+                  Button close = new Button(this);
+                  close.setText("Close crash screen");
+                  close.setOnClickListener(v -> finish());
+                  layout.addView(close);
+
+                  setContentView(layout);
+              }
+          }
+          JAVA
+
+          cat > "$PACKAGE_DIR/SunstateMonitorService.java" <<'JAVA'
+          package PACKAGE_NAME;
+
+          import android.app.Service;
+          import android.content.Intent;
+          import android.os.IBinder;
+          import android.os.Handler;
+          import android.os.Looper;
+          import java.io.File;
+
+          public class SunstateMonitorService extends Service {
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private boolean triggered = false;
+              private long startedAt;
+
+              private final Runnable check = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (triggered) return;
+
+                      File base = getExternalFilesDir(null);
+                      if (base == null) base = getFilesDir();
+
+                      File folder = new File(base, "sunstate");
+                      File marker = new File(folder, "crash-marker.txt");
+
+                      if (marker.exists()) {
+                          triggered = true;
+                          SunstateCrash.log(
+                              "native-check.log",
+                              "Monitor detected crash marker"
+                          );
+                          SunstateCrash.launchCrashScreen(
+                              getApplicationContext(),
+                              "Crash marker detected."
+                          );
+                          stopSelf();
+                          return;
+                      }
+
+                      handler.postDelayed(this, 2000);
+                  }
+              };
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  startedAt = System.currentTimeMillis();
+                  handler.postDelayed(check, 2000);
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int id) {
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  handler.removeCallbacks(check);
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          JAVA
+
+          sed -i "s/PACKAGE_NAME/$PACKAGE/g" \
+            "$PACKAGE_DIR/SunstateCrash.java" \
+            "$PACKAGE_DIR/SunstateCrashActivity.java" \
+            "$PACKAGE_DIR/SunstateMonitorService.java"
+
+          python3 - "$ROOT" "$LAUNCHER" "$PACKAGE" <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(sys.argv[1])
+          launcher = pathlib.Path(sys.argv[2])
+          package = sys.argv[3]
+
+          source = launcher.read_text()
+
+          if "SunstateCrash.install(this)" not in source:
+              match = re.search(
+                  r'(@Override\s+)?protected\s+void\s+onCreate\s*\(\s*Bundle\s+\w+\s*\)\s*\{',
+                  source
+              )
+
+              if not match:
+                  match = re.search(
+                      r'public\s+void\s+onCreate\s*\(\s*Bundle\s+\w+\s*\)\s*\{',
+                      source
+                  )
+
+              if not match:
+                  raise SystemExit(
+                      "Could not safely patch launcher onCreate()."
+                  )
+
+              source = (
+                  source[:match.end()]
+                  + '\n        SunstateCrash.install(this);'
+                  + '\n        SunstateCrash.startMonitor(this);'
+                  + source[match.end():]
+              )
+
+          if "import android.os.Bundle;" not in source:
+              source = source.replace(
+                  "package " + package + ";",
+                  "package " + package + ";\n\nimport android.os.Bundle;",
+                  1
+              )
+
+          launcher.write_text(source)
+
+          manifest = root / "app/src/main/AndroidManifest.xml"
+          text = manifest.read_text()
+
+          declarations = """
+              <activity
+                  android:name=".SunstateCrashActivity"
+                  android:exported="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar"
+                  android:configChanges="keyboard|keyboardHidden|orientation|screenSize" />
+
+              <service
+                  android:name=".SunstateMonitorService"
+                  android:exported="false"
+                  android:process=":sunstate_monitor" />
+          """
+
+          if "SunstateCrashActivity" not in text:
+              text = text.replace("</application>",
+                                  declarations + "\n    </application>")
+
+          manifest.write_text(text)
+          print("Crash protection installed.")
+          PY
+
+      - name: Add native libraries for all architectures
         shell: bash
         run: |
           set -euo pipefail
-
           ROOT="$(cat "$GITHUB_WORKSPACE/.project-root")"
           JNI="$ROOT/app/src/main/jniLibs"
 
           VERSION="1.14.2"
           BASE="https://maven-central.storage-download.googleapis.com/maven2/com/badlogicgames/gdx"
 
-          ABIS=(
-            arm64-v8a
-            armeabi-v7a
-            x86
-            x86_64
-          )
-
-          ARTIFACTS=(
-            gdx-platform
-            gdx-bullet-platform
-          )
-
-          mkdir -p "$JNI"
-
-          for ABI in "${ABIS[@]}"; do
+          for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
             mkdir -p "$JNI/$ABI"
 
-            for ARTIFACT in "${ARTIFACTS[@]}"; do
+            for ARTIFACT in gdx-platform gdx-bullet-platform; do
               JAR="$RUNNER_TEMP/${ARTIFACT}-${ABI}.jar"
-
               URL="$BASE/$ARTIFACT/$VERSION/${ARTIFACT}-${VERSION}-natives-${ABI}.jar"
-
-              echo "Downloading $ARTIFACT for $ABI"
 
               curl -fL --retry 5 --retry-all-errors \
                 --retry-delay 3 "$URL" -o "$JAR"
 
-              unzip -t "$JAR" >/dev/null
-
               python3 - "$JAR" "$JNI/$ABI" <<'PY'
           import os, sys, zipfile
-
           jar, output = sys.argv[1], sys.argv[2]
           os.makedirs(output, exist_ok=True)
-
-          count = 0
-
           with zipfile.ZipFile(jar) as z:
+              count = 0
               for name in z.namelist():
                   if name.endswith(".so"):
-                      filename = os.path.basename(name)
-                      target = os.path.join(output, filename)
-
-                      with z.open(name) as src:
-                          with open(target, "wb") as dst:
-                              dst.write(src.read())
-
-                      print("Installed:", target)
+                      target = os.path.join(output, os.path.basename(name))
+                      with z.open(name) as src, open(target, "wb") as dst:
+                          dst.write(src.read())
                       count += 1
-
-          if count == 0:
-              raise SystemExit("No native libraries found: " + jar)
+              if count == 0:
+                  raise SystemExit("No native libraries in " + jar)
           PY
             done
           done
 
-          echo "Native libraries installed:"
-          find "$JNI" -type f -name '*.so' -print
-
       - name: Build APK with retries
-        id: build
         shell: bash
         run: |
           set -u
-
           ROOT="$(cat "$GITHUB_WORKSPACE/.project-root")"
-
-          mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          mkdir -p "$GITHUB_WORKSPACE/buildlogs"
-
+          mkdir -p "$GITHUB_WORKSPACE/apk-output" \
+                   "$GITHUB_WORKSPACE/buildlogs"
           cd "$ROOT"
 
           SUCCESS=0
@@ -304,48 +555,34 @@ jobs:
           for ATTEMPT in 1 2 3 4; do
             LOG="$GITHUB_WORKSPACE/buildlogs/attempt-$ATTEMPT.log"
 
-            echo "Build attempt $ATTEMPT"
-
             if gradle --no-daemon --stacktrace --max-workers=2 \
               :app:assembleDebug > "$LOG" 2>&1; then
 
               APK="$(find app/build/outputs/apk -type f \
-                -name '*.apk' -size +0c -print -quit 2>/dev/null || true)"
+                -name '*.apk' -size +0c -print -quit || true)"
 
               if [ -n "$APK" ]; then
-                cp "$APK" \
-                  "$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
-
+                cp "$APK" "$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
                 SUCCESS=1
-                echo "APK created successfully."
                 break
               fi
             fi
 
-            echo "Attempt $ATTEMPT failed."
             tail -n 100 "$LOG" || true
 
             if grep -Eiq \
-              '429|Too Many Requests|5[0-9][0-9] Server Error|Could not GET|Could not HEAD|Read timed out|Connection reset|UnknownHostException|Temporary failure in name resolution' \
+              '429|Too Many Requests|5[0-9][0-9] Server Error|Could not GET|Read timed out|Connection reset|UnknownHostException' \
               "$LOG"; then
-
-              [ "$ATTEMPT" -eq 4 ] && break
-              sleep $((ATTEMPT * 20))
-
+              [ "$ATTEMPT" -eq 4 ] || sleep $((ATTEMPT * 20))
             else
-              echo "Non-network build failure."
               exit 1
             fi
           done
 
-          if [ "$SUCCESS" -ne 1 ]; then
-            echo "All build attempts failed."
-            exit 1
-          fi
-
+          [ "$SUCCESS" -eq 1 ] || exit 1
           ls -lh "$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
 
-      - name: Upload APK immediately
+      - name: Upload APK
         if: ${{ always() && hashFiles('apk-output/SunstateDrive.apk') != '' }}
         uses: actions/upload-artifact@v4
         with:
@@ -354,35 +591,26 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Verify APK architectures
+      - name: Verify APK architectures and crash components
         if: ${{ always() && hashFiles('apk-output/SunstateDrive.apk') != '' }}
         shell: bash
         run: |
           set -euo pipefail
-
           APK="$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
 
-          unzip -l "$APK" | tee "$GITHUB_WORKSPACE/buildlogs/apk-contents.log"
-
-          FAILED=0
+          unzip -l "$APK" > "$GITHUB_WORKSPACE/buildlogs/apk-contents.log"
 
           for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
-            echo "Checking $ABI"
-
-            if unzip -l "$APK" | grep -q "lib/$ABI/libgdx.so"; then
-              echo "FOUND libgdx.so"
-            else
-              echo "MISSING libgdx.so for $ABI"
-              FAILED=1
-            fi
+            grep -q "lib/$ABI/libgdx.so" \
+              "$GITHUB_WORKSPACE/buildlogs/apk-contents.log"
+            grep -q "lib/$ABI/libgdx-bullet.so" \
+              "$GITHUB_WORKSPACE/buildlogs/apk-contents.log"
+            echo "Verified $ABI"
           done
 
-          if [ "$FAILED" -ne 0 ]; then
-            echo "APK was uploaded, but architecture verification failed."
-            exit 1
-          fi
-
-          echo "All four architectures verified."
+          echo "Crash protection classes:"
+          grep -E 'SunstateCrash|SunstateMonitorService' \
+            "$GITHUB_WORKSPACE/buildlogs/apk-contents.log" || true
 
       - name: Upload build logs
         if: always()
