@@ -40,17 +40,19 @@ jobs:
             "platforms;android-36" \
             "build-tools;36.0.0"
 
-      - name: Find and extract project
+      - name: Find and extract Sunstate Drive project
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p .sunstate-extract buildlogs
+          mkdir -p "$GITHUB_WORKSPACE/.sunstate-extract" "$GITHUB_WORKSPACE/buildlogs"
+          : > "$GITHUB_WORKSPACE/project-discovery.log"
           ROOT=""
 
           while IFS= read -r -d '' FILE; do
-            echo "Checking: $FILE"
+            echo "Checking candidate: $FILE" | tee -a "$GITHUB_WORKSPACE/project-discovery.log"
 
             if ! file "$FILE" | grep -qi 'zip archive'; then
+              echo "Not a ZIP archive; skipping." | tee -a "$GITHUB_WORKSPACE/project-discovery.log"
               continue
             fi
 
@@ -62,99 +64,161 @@ jobs:
           try:
               with zipfile.ZipFile(source) as archive:
                   bad = archive.testzip()
-                  if bad:
+                  if bad is not None:
                       raise ValueError(f"Corrupt ZIP member: {bad}")
                   base = os.path.realpath(destination)
                   for member in archive.infolist():
                       target = os.path.realpath(os.path.join(base, member.filename))
                       if target != base and not target.startswith(base + os.sep):
-                          raise ValueError("Unsafe archive path")
+                          raise ValueError(f"Unsafe archive path: {member.filename}")
                   archive.extractall(base)
           except Exception as error:
-              print(error)
+              print(f"Extraction failed: {error}")
               sys.exit(1)
           PY
             then
-              echo "Extraction failed. Trying next archive."
+              echo "Extraction failed; trying the next candidate." | tee -a "$GITHUB_WORKSPACE/project-discovery.log"
               continue
             fi
 
             FOUND="$(find "$DEST" -type f -name settings.gradle -print -quit)"
             if [ -n "$FOUND" ]; then
               ROOT="$(dirname "$FOUND")"
+              echo "Found project in archive: $ROOT" | tee -a "$GITHUB_WORKSPACE/project-discovery.log"
               break
             fi
+
+            echo "Archive did not contain settings.gradle; trying next candidate." | tee -a "$GITHUB_WORKSPACE/project-discovery.log"
           done < <(find "$GITHUB_WORKSPACE" -type f \
             \( -iname '*.zip' -o -iname '*sunstate*drive*' \) \
             ! -path '*/.git/*' ! -path '*/.sunstate-extract/*' -print0)
 
           if [ -z "$ROOT" ]; then
-            FOUND="$(find "$GITHUB_WORKSPACE" -type f \
-              -name settings.gradle \
-              ! -path '*/.git/*' \
-              ! -path '*/.sunstate-extract/*' -print -quit)"
+            FOUND="$(find "$GITHUB_WORKSPACE" -type f -name settings.gradle \
+              ! -path '*/.git/*' -print -quit)"
             if [ -n "$FOUND" ]; then
               ROOT="$(dirname "$FOUND")"
+              echo "Using already-extracted project: $ROOT" | tee -a "$GITHUB_WORKSPACE/project-discovery.log"
             fi
           fi
 
           if [ -z "$ROOT" ]; then
-            echo "ERROR: Android project not found."
+            echo "ERROR: No Gradle project found." | tee -a "$GITHUB_WORKSPACE/project-discovery.log"
             exit 1
           fi
 
-          if [ ! -f "$ROOT/app/build.gradle" ] || \
-             [ ! -f "$ROOT/app/src/main/AndroidManifest.xml" ]; then
-            echo "ERROR: Android project files are missing."
+          if [ ! -f "$ROOT/app/build.gradle" ] || [ ! -f "$ROOT/app/src/main/AndroidManifest.xml" ]; then
+            echo "ERROR: Project is missing app/build.gradle or AndroidManifest.xml." | tee -a "$GITHUB_WORKSPACE/project-discovery.log"
             exit 1
           fi
 
           echo "$ROOT" > "$GITHUB_WORKSPACE/.sunstate-project-root"
-          echo "Project found: $ROOT"
+          echo "Selected project: $ROOT" | tee -a "$GITHUB_WORKSPACE/project-discovery.log"
 
-      - name: Upgrade Android build configuration
+      - name: Upgrade Android configuration and patch Java compile errors
         shell: bash
         run: |
           set -euo pipefail
           ROOT="$(cat "$GITHUB_WORKSPACE/.sunstate-project-root")"
 
-          python3 - "$ROOT" <<'PY'
-          import pathlib, re, sys
+          python3 - "$ROOT" <<'PY' | tee "$GITHUB_WORKSPACE/buildlogs/source-patch.log"
+          import pathlib
+          import re
+          import sys
 
           root = pathlib.Path(sys.argv[1])
-          files = list(root.rglob("*.gradle")) + list(root.rglob("*.gradle.kts"))
 
-          for path in files:
-              if ".gradle" not in str(path):
+          # Update Android Gradle Plugin and compile SDK versions.
+          gradle_files = [
+              root / "build.gradle",
+              root / "app/build.gradle",
+              root / "settings.gradle"
+          ]
+
+          for path in gradle_files:
+              if not path.exists():
                   continue
 
-              source = path.read_text(encoding="utf-8")
-              original = source
+              text = path.read_text(encoding="utf-8")
+              updated = text.replace("8.7.3", "8.9.1")
 
-              source = source.replace("8.7.3", "8.9.1")
-
-              source = re.sub(
+              updated = re.sub(
                   r'(\bcompileSdk(?:Version)?\s*(?:=\s*)?)35\b',
                   r'\g<1>36',
-                  source
+                  updated
               )
 
-              source = re.sub(
+              updated = re.sub(
                   r'(\bcompileSdk(?:Version)?\s*\(\s*)35(\s*\))',
                   r'\g<1>36\g<2>',
-                  source
+                  updated
               )
 
-              if source != original:
-                  path.write_text(source, encoding="utf-8")
-                  print(f"Updated: {path}")
+              if updated != text:
+                  path.write_text(updated, encoding="utf-8")
+                  print(f"Updated Android configuration: {path}")
 
+          # Locate the actual game source file.
+          source_files = list(
+              (root / "app/src/main/java").rglob("SunstateGame.java")
+          )
+
+          if not source_files:
+              raise SystemExit(
+                  "ERROR: SunstateGame.java was not found."
+              )
+
+          for path in source_files:
+              text = path.read_text(encoding="utf-8")
+
+              # Fix missing BoundingBox import.
+              required_import = (
+                  "import com.badlogic.gdx.math.collision.BoundingBox;"
+              )
+
+              if required_import not in text:
+                  package_match = re.search(
+                      r'(?m)^package\s+[\w.]+\s*;\s*',
+                      text
+                  )
+
+                  if not package_match:
+                      raise SystemExit(
+                          f"Could not locate package declaration in {path}"
+                      )
+
+                  insert_at = package_match.end()
+                  text = (
+                      text[:insert_at]
+                      + "\n"
+                      + required_import
+                      + text[insert_at:]
+                  )
+
+                  print(f"Added BoundingBox import: {path}")
+              else:
+                  print("BoundingBox import already exists.")
+
+              # Fix ambiguity between java.util.Collections and
+              # com.badlogic.gdx.utils.Collections.
+              text, count = re.subn(
+                  r'(?<![\w.])Collections\.newSetFromMap\s*\(',
+                  'java.util.Collections.newSetFromMap(',
+                  text
+              )
+
+              if count:
+                  print(
+                      f"Qualified java.util.Collections "
+                      f"at {count} call(s)."
+                  )
+              else:
+                  print("No ambiguous Collections call found.")
+
+              path.write_text(text, encoding="utf-8")
+
+          print("Source patch completed.")
           PY
-
-          echo "Checking updated Android configuration:"
-          grep -R -n -E '8\.9\.1|compileSdk' \
-            "$ROOT/build.gradle" "$ROOT/app/build.gradle" \
-            "$ROOT/settings.gradle" 2>/dev/null || true
 
       - name: Build APK with network retries
         shell: bash
@@ -163,54 +227,52 @@ jobs:
           ROOT="$(cat "$GITHUB_WORKSPACE/.sunstate-project-root")"
           cd "$ROOT"
 
-          mkdir -p "$GITHUB_WORKSPACE/buildlogs" \
-                   "$GITHUB_WORKSPACE/apk-output"
-
+          mkdir -p "$GITHUB_WORKSPACE/buildlogs" "$GITHUB_WORKSPACE/apk-output"
           SUCCESS=0
 
           for ATTEMPT in 1 2 3 4; do
             echo "Build attempt $ATTEMPT of 4"
-
             LOG="$GITHUB_WORKSPACE/buildlogs/attempt-$ATTEMPT.log"
 
-            if gradle --no-daemon --stacktrace \
-              --max-workers=2 \
+            if gradle --no-daemon --stacktrace --max-workers=2 \
               :app:assembleDebug > "$LOG" 2>&1; then
 
-              APK="$(find app/build/outputs/apk \
-                -type f -name '*.apk' -size +0c \
-                -print -quit 2>/dev/null || true)"
+              APK="$(find app/build/outputs/apk -type f \
+                -name '*.apk' -size +0c -print -quit 2>/dev/null || true)"
 
               if [ -n "$APK" ]; then
-                cp "$APK" \
-                  "$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
+                cp "$APK" "$GITHUB_WORKSPACE/apk-output/SunstateDrive.apk"
+                echo "APK created: $APK"
                 SUCCESS=1
                 break
               fi
+
+              echo "Gradle succeeded but no non-empty APK was found." >> "$LOG"
             fi
 
             if grep -Eiq \
-              '429|Too Many Requests|5[0-9][0-9] Server Error|Could not GET|Could not HEAD|Read timed out|Connection reset|Temporary failure in name resolution' \
+              '429|Too Many Requests|5[0-9][0-9] Server Error|Could not GET|Could not HEAD|Read timed out|Connection reset|UnknownHostException|Temporary failure in name resolution' \
               "$LOG"; then
-              WAIT=$((ATTEMPT * 30))
-              echo "Network issue. Retrying in $WAIT seconds."
-              sleep "$WAIT"
+
+              if [ "$ATTEMPT" -lt 4 ]; then
+                WAIT=$((ATTEMPT * 30))
+                echo "Network error. Retrying in $WAIT seconds."
+                sleep "$WAIT"
+              fi
             else
-              echo "Build configuration or source error:"
-              tail -n 100 "$LOG"
+              echo "Non-network build error. Stopping retries."
+              tail -n 120 "$LOG"
               exit 1
             fi
           done
 
           if [ "$SUCCESS" -ne 1 ]; then
-            echo "All build attempts failed."
-            tail -n 120 "$GITHUB_WORKSPACE/buildlogs/attempt-4.log"
+            echo "Build failed after all network retries."
+            tail -n 120 "$GITHUB_WORKSPACE/buildlogs/attempt-4.log" || true
             exit 1
           fi
 
-          echo "APK created successfully."
-
-      - name: Upload APK
+      - name: Upload APK artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
@@ -219,12 +281,13 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload build logs
+      - name: Upload diagnostics and build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Sunstate-Drive-Build-Logs
           path: |
+            project-discovery.log
             buildlogs/
           if-no-files-found: warn
           retention-days: 30
